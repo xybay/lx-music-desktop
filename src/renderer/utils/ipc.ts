@@ -180,6 +180,15 @@ export const sendPlayerStatus = (status: Partial<LX.Player.Status>) => {
 export const sendOpenAPIAction = async(action: LX.OpenAPI.Actions) => {
   return rendererInvoke<LX.OpenAPI.Actions, LX.OpenAPI.Status>(WIN_MAIN_RENDERER_EVENT_NAME.open_api_action, action)
 }
+export const onOpenAPIDownloadAction = (listener: LX.IpcRendererEventListenerParams<LX.OpenAPI.DownloadActionRequest>): RemoveListener => {
+  rendererOn(WIN_MAIN_RENDERER_EVENT_NAME.open_api_download_action, listener)
+  return () => {
+    rendererOff(WIN_MAIN_RENDERER_EVENT_NAME.open_api_download_action, listener)
+  }
+}
+export const sendOpenAPIDownloadResult = async(result: LX.OpenAPI.DownloadActionResult) => {
+  return rendererInvoke<LX.OpenAPI.DownloadActionResult>(WIN_MAIN_RENDERER_EVENT_NAME.open_api_download_result, result)
+}
 
 export const saveLastStartInfo = (version: string) => {
   rendererSend(WIN_MAIN_RENDERER_EVENT_NAME.save_data, {

@@ -4,10 +4,14 @@ import {
   startServer,
   stopServer,
   getStatus,
+  sendDownloadResult,
 } from '@main/modules/openApi'
 
 
 export default () => {
+  mainHandle<LX.OpenAPI.DownloadActionResult>(WIN_MAIN_RENDERER_EVENT_NAME.open_api_download_result, async({ params }) => {
+    sendDownloadResult(params)
+  })
   mainHandle<LX.OpenAPI.Actions, any>(WIN_MAIN_RENDERER_EVENT_NAME.open_api_action, async({ params: data }) => {
     switch (data.action) {
       case 'enable':
