@@ -10,6 +10,37 @@ declare namespace LX {
       port: string
       bindLan: boolean
     }
+    interface DownloadByKeywordRequest {
+      keywords: string
+      quality?: LX.Quality
+      source?: LX.OnlineSource | 'all'
+      listId?: string
+      dryRun?: boolean
+    }
+    interface DownloadMusicInfo {
+      id: string
+      name: string
+      singer: string
+      source: LX.Source
+      albumName: string
+      interval: string | null
+    }
+    interface DownloadResult {
+      success: boolean
+      message: string
+      matched?: DownloadMusicInfo
+      score?: number
+      quality?: LX.Quality
+      taskIds?: string[]
+    }
+    interface DownloadActionRequest {
+      requestId: string
+      data: DownloadByKeywordRequest
+    }
+    interface DownloadActionResult {
+      requestId: string
+      result: DownloadResult
+    }
 
     interface ActionBase <A> {
       action: A

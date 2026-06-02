@@ -1,10 +1,12 @@
 import http from 'node:http'
 import querystring from 'node:querystring'
+import { randomUUID } from 'node:crypto'
 import type { Socket } from 'node:net'
+import { WIN_MAIN_RENDERER_EVENT_NAME } from '@common/ipcNames'
 import { getAddress } from '@common/utils/nodejs'
-import { sendTaskbarButtonClick } from '@main/modules/winMain'
+import { sendEvent, sendTaskbarButtonClick } from '@main/modules/winMain'
 
-const sendResponse = (res: http.ServerResponse, code = 200, msg: string | Record<any, unknown> = 'OK', contentType = 'text/plain; charset=utf-8') => {
+const sendResponse = (res: http.ServerResponse, code = 200, msg: unknown = 'OK', contentType = 'text/plain; charset=utf-8') => {
   res.writeHead(code, {
     'Content-Type': contentType,
     'Access-Control-Allow-Origin': '*',
@@ -12,8 +14,12 @@ const sendResponse = (res: http.ServerResponse, code = 200, msg: string | Record
   if (typeof msg === 'object') {
     res.end(JSON.stringify(msg))
   } else {
-    res.end(msg)
+    res.end(String(msg))
   }
+}
+
+const sendJsonResponse = (res: http.ServerResponse, code: number, msg: unknown) => {
+  sendResponse(res, code, msg, 'application/json; charset=utf-8')
 }
 
 let status: LX.OpenAPI.Status = {
@@ -28,6 +34,11 @@ let httpServer: http.Server
 let sockets = new Set<Socket>()
 let responses = new Map<http.ServerResponse<http.IncomingMessage>, SubscribeKeys[]>()
 let playerStatusKeys: SubscribeKeys[]
+const downloadRequests = new Map<string, {
+  resolve: (result: LX.OpenAPI.DownloadResult) => void
+  reject: (err: Error) => void
+  timer: NodeJS.Timeout
+}>()
 
 const defaultFilter = [
   'status',
@@ -82,132 +93,184 @@ const handleSubscribePlayerStatus = (req: http.IncomingMessage, res: http.Server
   }
 }
 
+const readJsonBody = async(req: http.IncomingMessage, maxSize = 16 * 1024) => new Promise<any>((resolve, reject) => {
+  let body = ''
+  req.setEncoding('utf8')
+  req.on('data', chunk => {
+    body += chunk
+    if (body.length > maxSize) {
+      reject(new Error('Request body too large'))
+      req.destroy()
+    }
+  })
+  req.on('end', () => {
+    if (!body.trim()) {
+      resolve({})
+      return
+    }
+    try {
+      resolve(JSON.parse(body))
+    } catch {
+      reject(new Error('Invalid JSON body'))
+    }
+  })
+  req.on('error', reject)
+})
+
+const normalizeDownloadRequest = (data: any): LX.OpenAPI.DownloadByKeywordRequest => {
+  const body = data && typeof data == 'object' ? data : {}
+  let keywords = typeof body.keywords == 'string'
+    ? body.keywords
+    : typeof body.keyword == 'string'
+      ? body.keyword
+      : typeof body.name == 'string'
+        ? body.name
+        : ''
+  keywords = keywords.trim()
+  if (!keywords) throw new Error('keywords is required')
+  if (keywords.length > 128) keywords = keywords.substring(0, 128)
+
+  const qualitys = new Set<LX.Quality>(['flac24bit', 'flac', 'wav', 'ape', '320k', '192k', '128k'])
+  const sourceList = new Set<LX.OnlineSource | 'all'>(['kw', 'kg', 'tx', 'wy', 'mg', 'all'])
+  const request: LX.OpenAPI.DownloadByKeywordRequest = { keywords }
+  if (qualitys.has(body.quality)) request.quality = body.quality
+  if (sourceList.has(body.source)) request.source = body.source
+  if (typeof body.listId == 'string') request.listId = body.listId
+  if (typeof body.dryRun == 'boolean') request.dryRun = body.dryRun
+  return request
+}
+
+const requestDownloadByKeyword = async(data: LX.OpenAPI.DownloadByKeywordRequest) => new Promise<LX.OpenAPI.DownloadResult>((resolve, reject) => {
+  const requestId = randomUUID()
+  const timer = setTimeout(() => {
+    downloadRequests.delete(requestId)
+    reject(new Error('Download request timeout'))
+  }, 30_000)
+
+  downloadRequests.set(requestId, { resolve, reject, timer })
+  try {
+    sendEvent<LX.OpenAPI.DownloadActionRequest>(WIN_MAIN_RENDERER_EVENT_NAME.open_api_download_action, {
+      requestId,
+      data,
+    })
+  } catch (err: any) {
+    clearTimeout(timer)
+    downloadRequests.delete(requestId)
+    reject(err)
+  }
+})
+
 const handleStartServer = async(port: number, ip: string) => new Promise<void>((resolve, reject) => {
   playerStatusKeys = Object.keys(global.lx.player_status) as SubscribeKeys[]
   httpServer = http.createServer((req, res): void => {
     const [endUrl, query] = `/${req.url?.split('/').at(-1) ?? ''}`.split('?')
     let code = 200
-    let msg = 'OK'
-    switch (endUrl) {
-      case '/status':
-        handleSendStatus(res, query)
-        return
-        // case '/test':
-        //   code = 200
-        //   res.setHeader('Content-Type', 'text/html; charset=utf-8')
-        //   msg = `<!DOCTYPE html>
-        //   <html lang="en">
-        //     <head>
-        //       <meta charset="UTF-8" />
-        //       <meta http-equiv="X-UA-Compatible" content="IE=edge" />
-        //       <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-        //       <title>Nodejs Server-Sent Events</title>
-        //     </head>
-        //     <body>
-        //       <h1>Hello SSE!</h1>
-
-        //       <h2>List of Server-sent events</h2>
-        //       <ul id="sse-list"></ul>
-
-        //       <script>
-        //         const subscription = new EventSource('/subscribe-player-status');
-
-        //       // Default events
-        //       subscription.addEventListener('open', () => {
-        //           console.log('Connection opened')
-        //       });
-
-      //       subscription.addEventListener('error', (err) => {
-      //           console.error(err)
-      //       });
-      //       subscription.addEventListener('lyricLineText', (event) => {
-      //           console.log(event.data)
-      //       });
-      //       subscription.addEventListener('progress', (event) => {
-      //           console.log(event.data)
-      //       });
-      //       subscription.addEventListener('name', (event) => {
-      //           console.log(event.data)
-      //       });
-      //       subscription.addEventListener('singer', (event) => {
-      //           console.log(event.data)
-      //       });
-      //       </script>
-      //     </body>
-      //   </html>`
-      //   break
-      case '/lyric':
-        msg = global.lx.player_status.lyric
-        break
-      case '/lyric-all':
-        handleSendAllLyric(res)
-        return
-      case '/play':
-        sendTaskbarButtonClick('play')
-        break
-      case '/pause':
-        sendTaskbarButtonClick('pause')
-        break
-      case '/skip-next':
-        sendTaskbarButtonClick('next')
-        break
-      case '/skip-prev':
-        sendTaskbarButtonClick('prev')
-        break
-      case '/seek': {
-        const offset = parseFloat(querystring.parse(query ?? '').offset as string)
-        if (Number.isNaN(offset) || offset < 0 || offset > global.lx.player_status.duration) {
-          code = 400
-          msg = 'Invalid offset'
-        } else {
-          sendTaskbarButtonClick('seek', parseFloat(offset.toFixed(3)))
-        }
-        break
-      }
-      case '/collect':
-        sendTaskbarButtonClick('collect')
-        break
-      case '/uncollect':
-        sendTaskbarButtonClick('unCollect')
-        break
-      case '/volume': {
-        const volume = parseInt(querystring.parse(query ?? '').volume as string)
-        if (Number.isNaN(volume) || volume < 0 || volume > 100) {
-          code = 400
-          msg = 'Invalid volume'
-        } else {
-          sendTaskbarButtonClick('volume', volume / 100)
-        }
-        break
-      }
-      case '/mute': {
-        const mute = querystring.parse(query ?? '').mute
-        if (mute == 'true') {
-          sendTaskbarButtonClick('mute', true)
-        } else if (mute == 'false') {
-          sendTaskbarButtonClick('mute', false)
-        } else {
-          code = 400
-          msg = 'Invalid mute value'
-        }
-        break
-      }
-      case '/subscribe-player-status':
-        try {
-          handleSubscribePlayerStatus(req, res, query)
+    let msg: unknown = 'OK'
+    void (async() => {
+      switch (endUrl) {
+        case '/status':
+          handleSendStatus(res, query)
           return
-        } catch (err) {
-          console.log(err)
-          code = 500
-          msg = 'Error'
+        case '/lyric':
+          msg = global.lx.player_status.lyric
+          break
+        case '/lyric-all':
+          handleSendAllLyric(res)
+          return
+        case '/play':
+          sendTaskbarButtonClick('play')
+          break
+        case '/pause':
+          sendTaskbarButtonClick('pause')
+          break
+        case '/skip-next':
+          sendTaskbarButtonClick('next')
+          break
+        case '/skip-prev':
+          sendTaskbarButtonClick('prev')
+          break
+        case '/seek': {
+          const offset = parseFloat(querystring.parse(query ?? '').offset as string)
+          if (Number.isNaN(offset) || offset < 0 || offset > global.lx.player_status.duration) {
+            code = 400
+            msg = 'Invalid offset'
+          } else {
+            sendTaskbarButtonClick('seek', parseFloat(offset.toFixed(3)))
+          }
+          break
         }
-        break
-      default:
-        code = 401
-        msg = 'Forbidden'
-        break
-    }
-    sendResponse(res, code, msg)
+        case '/collect':
+          sendTaskbarButtonClick('collect')
+          break
+        case '/uncollect':
+          sendTaskbarButtonClick('unCollect')
+          break
+        case '/volume': {
+          const volume = parseInt(querystring.parse(query ?? '').volume as string)
+          if (Number.isNaN(volume) || volume < 0 || volume > 100) {
+            code = 400
+            msg = 'Invalid volume'
+          } else {
+            sendTaskbarButtonClick('volume', volume / 100)
+          }
+          break
+        }
+        case '/mute': {
+          const mute = querystring.parse(query ?? '').mute
+          if (mute == 'true') {
+            sendTaskbarButtonClick('mute', true)
+          } else if (mute == 'false') {
+            sendTaskbarButtonClick('mute', false)
+          } else {
+            code = 400
+            msg = 'Invalid mute value'
+          }
+          break
+        }
+        case '/subscribe-player-status':
+          try {
+            handleSubscribePlayerStatus(req, res, query)
+            return
+          } catch (err) {
+            console.log(err)
+            code = 500
+            msg = 'Error'
+          }
+          break
+        case '/download-by-keyword': {
+          if (req.method != 'POST') {
+            code = 405
+            msg = 'Method Not Allowed'
+            break
+          }
+          try {
+            const result = await requestDownloadByKeyword(normalizeDownloadRequest(await readJsonBody(req)))
+            sendJsonResponse(res, result.success ? 200 : 404, result)
+            return
+          } catch (err: any) {
+            code = err.message == 'keywords is required' || err.message == 'Invalid JSON body' || err.message == 'Request body too large'
+              ? 400
+              : 500
+            msg = {
+              success: false,
+              message: err.message,
+            }
+            sendJsonResponse(res, code, msg)
+            return
+          }
+        }
+        default:
+          code = 401
+          msg = 'Forbidden'
+          break
+      }
+      sendResponse(res, code, msg)
+    })().catch((err: any) => {
+      sendResponse(res, 500, {
+        success: false,
+        message: err.message,
+      }, 'application/json; charset=utf-8')
+    })
   })
   httpServer.on('error', error => {
     console.log(error)
@@ -245,6 +308,11 @@ const handleStopServer = async() => new Promise<void>((resolve, reject) => {
   for (const socket of sockets) socket.destroy()
   sockets.clear()
   responses.clear()
+  for (const [requestId, request] of downloadRequests) {
+    clearTimeout(request.timer)
+    request.reject(new Error('Open API server stopped'))
+    downloadRequests.delete(requestId)
+  }
 })
 
 
@@ -295,3 +363,11 @@ export const startServer = async(port: number, bindLan: boolean) => {
 }
 
 export const getStatus = (): LX.OpenAPI.Status => status
+
+export const sendDownloadResult = ({ requestId, result }: LX.OpenAPI.DownloadActionResult) => {
+  const request = downloadRequests.get(requestId)
+  if (!request) return
+  clearTimeout(request.timer)
+  downloadRequests.delete(requestId)
+  request.resolve(result)
+}
